@@ -15,7 +15,7 @@ import type { SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persis
 import type { SessionPersistenceSnapshot } from '@deepseek-ai/dsh-session-persistence'
 import { MemoryMediaPool, MemoryStorageBackend } from '../../../storage/storage-domain/tests/helpers/memory-backend.ts'
 import WorkspaceRegistry, {
-  type WorkspaceId,
+  WorkspaceId,
   type workspaceDomainState,
   workspaceRecord,
   WorkspaceMoveInvalidError,
