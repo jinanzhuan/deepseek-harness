@@ -60,7 +60,12 @@ async function bench(access: ClientAccessState, options: { ungroupedSession?: Se
   runtime.ctx.provide('uiConversation', {})
   runtime.ctx.provide('layout', { selectPanel: vi.fn(), beginNavigation: () => new AbortController().signal })
   runtime.releaseWorkspaceSource()
-  runtime.remote.provideNamespaces({ directoryPicker: {} })
+  // The member-row reveal verbs read the Session Remote; this lane asserts
+  // nothing about them, so the namespace answers "unsupported".
+  runtime.remote.provideNamespaces({
+    directoryPicker: {},
+    session: { canOpenWorkspacePath: async () => ({ ok: true as const, value: false }) },
+  })
   const locale = new LocaleRuntime(runtime.ctx)
   runtime.ctx.provide('locale', locale)
   runtime.slots.installLocale(locale)

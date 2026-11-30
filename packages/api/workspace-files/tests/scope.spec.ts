@@ -117,6 +117,21 @@ describe('Workspace Files Session scope lookup', () => {
       await expect(lookup.resolve(missingId)).resolves.toBeUndefined()
       expect(stat.mock.calls.map(([id]) => id)).toEqual([coldId, coldId, fallbackId, missingId])
 
+      // A session accounted by a multi-root workspace lists every member root.
+      const memberRoot = resolve('member-workspace')
+      ctx.provide('workspaceRegistry', {
+        pathsForSession: (id: SessionId) => {
+          if (id === liveId) return [liveRoot, memberRoot]
+          if (id === coldId) return []
+          return undefined
+        },
+      } as never)
+      await expect(lookup.resolve(liveId)).resolves.toEqual({
+        sessionId: liveId, workspaceRoot: liveRoot, listRoots: [liveRoot, memberRoot],
+      })
+      // An empty member set falls back to the single workspace root.
+      await expect(lookup.resolve(coldId)).resolves.toEqual({ sessionId: coldId, workspaceRoot: coldRoot })
+
       await workspaceFiles.dispose()
       expect(ctx.typert.lookups.get('workspaceFileScope')).toBeUndefined()
     } finally {

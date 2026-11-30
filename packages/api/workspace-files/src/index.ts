@@ -32,6 +32,7 @@ import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-session-projection-cache'
+import type {} from '@deepseek-ai/dsh-workspace'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { Remote, RemoteError, TypertRemoteService, type TypertLookup } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-working-directory'
@@ -71,6 +72,13 @@ export interface WorkspaceFileScope {
    * its header directory, else the deployment fallback.
    */
   readonly workspaceRoot: string
+  /**
+   * Every member directory of the Session's workspace, primary root first,
+   * when the Session is accounted by a multi-root Workspace; directory
+   * listing is confined to ANY member root and reports paths relative to the
+   * containing member. Absent falls back to the single {@link workspaceRoot}.
+   */
+  readonly listRoots?: readonly string[]
 }
 
 /**
@@ -86,11 +94,26 @@ async function workspaceFileScopeOf(
   ctx: Context, sessionId: SessionId, signal?: AbortSignal,
 ): Promise<WorkspaceFileScope | undefined> {
   const live = ctx.get('sessions')?.get(sessionId)
-  if (live !== undefined) return { sessionId, workspaceRoot: ctx.sandboxPolicy.resolve({ session: live }).workspaceRoot }
-  const stored = await ctx.get('sessionPersistence')?.stat(sessionId, signal === undefined ? undefined : { signal })
-  if (stored === undefined) return undefined
-  const cached = ctx.get('sessionProjectionCache')?.cachedSnapshot(stored.header, ['workingDirectory'])?.values.workingDirectory
-  return { sessionId, workspaceRoot: cached ?? stored.header.cwd ?? ctx.sandboxPolicy.workspaceRoot }
+  const stored = live === undefined
+    ? await ctx.get('sessionPersistence')?.stat(sessionId, signal === undefined ? undefined : { signal })
+    : undefined
+  if (live === undefined && stored === undefined) return undefined
+  const cached = stored === undefined
+    ? undefined
+    : ctx.get('sessionProjectionCache')?.cachedSnapshot(stored.header, ['workingDirectory'])?.values.workingDirectory
+  const workspaceRoot = live !== undefined
+    ? ctx.sandboxPolicy.resolve({ session: live }).workspaceRoot
+    : cached ?? stored?.header.cwd ?? ctx.sandboxPolicy.workspaceRoot
+  // Multi-root widening: a Session accounted by a multi-root Workspace may
+  // reach every member directory of that workspace, not only its own root;
+  // unaccounted Sessions keep single-root behavior. Read leniently: the
+  // registry is optional to this package and may still be loading.
+  const members = ctx.get('workspaceRegistry')?.pathsForSession(sessionId)
+  return {
+    sessionId,
+    workspaceRoot,
+    ...members === undefined || members.length === 0 ? {} : { listRoots: [...members] },
+  }
 }
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -359,7 +382,7 @@ export class WorkspaceFiles extends TypertRemoteService {
         { path, kind: entry.type },
       )
     }
-    const { target, workspacePath } = await this.confine(root, workspaceRoot, path, signal)
+    const { target, workspacePath } = await this.confine(workspaceFileScope, root, workspaceRoot, path, signal)
     if (entry.type === 'symlink') {
       const info = await this.ctx.fs.stat(target, signal)
       if (info?.type !== 'directory') {
@@ -493,18 +516,26 @@ export class WorkspaceFiles extends TypertRemoteService {
   }
 
   /**
-   * Resolve an inspected directory path and name it as a workspace path. A
-   * target inside the workspace root is named by its resolved position; a
-   * target outside it is accepted only when the backend's unresolved spelling
-   * of the path descends from its spelling of the root, and is named by that
-   * descent.
+   * Resolve an inspected directory path and name it as a workspace path. The
+   * target is accepted when ANY member root of the Session's workspace
+   * contains it, and is then named relative to that containing member; a
+   * target outside every member is accepted only when the backend's unresolved
+   * spelling of the path descends from its spelling of the primary root, and is
+   * named by that descent.
    */
   private async confine(
-    root: FsTarget, workspaceRoot: string, path: string, signal: AbortSignal,
+    workspaceFileScope: WorkspaceFileScope,
+    root: FsTarget,
+    workspaceRoot: string,
+    path: string,
+    signal: AbortSignal,
   ): Promise<{ target: FsTarget; workspacePath: string }> {
     const target = await this.ctx.fs.resolve(path, { cwd: workspaceRoot, signal })
-    if (this.ctx.fs.contains(root, target)) {
-      return { target, workspacePath: workspacePathOf(this.ctx.fs.fileUrl(root), this.ctx.fs.fileUrl(target)) }
+    for (const memberRoot of workspaceFileScope.listRoots ?? [workspaceRoot]) {
+      const memberTarget = memberRoot === workspaceRoot ? root : await this.ctx.fs.resolve(memberRoot, { signal })
+      if (this.ctx.fs.contains(memberTarget, target)) {
+        return { target, workspacePath: workspacePathOf(this.ctx.fs.fileUrl(memberTarget), this.ctx.fs.fileUrl(target)) }
+      }
     }
     const workspacePath = workspaceDescent(root.displayPath, target.displayPath)
     if (workspacePath === undefined) {

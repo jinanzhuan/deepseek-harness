@@ -26,6 +26,7 @@ import css from './WorkspacePicker.module.css'
 
 const ADD_WORKSPACE = '::add-workspace'
 const VISIBLE_WORKSPACE_ROWS = 6
+const IMPORT_CODE_WORKSPACE = '::import-code-workspace'
 
 /** Core flow props: the owner supplies popover control and pick semantics. */
 export interface WorkspacePickFlowProps {
@@ -55,6 +56,20 @@ export interface WorkspacePickFlowProps {
   side?: 'bottom' | 'top' | 'right'
   /** Currently active workspace (trailing check in the picker list). */
   selectedId?: WorkspaceId | undefined
+  /**
+   * Multi-root target: when set (with `addProject`), a picked directory joins
+   * this Workspace as a member instead of creating a new Workspace.
+   */
+  projectTarget?: WorkspaceId | null | undefined
+  /** Add one member directory to a Workspace; its rejection may carry a Host failure code. */
+  addProject?: ((workspaceId: WorkspaceId, path: string) => Promise<void>) | undefined
+  /** Release the add-project target at explicit flow endpoints (picked, cancelled, error dismissed). */
+  onClearProjectTarget?: (() => void) | undefined
+  /**
+   * Import one `.code-workspace` document as a Workspace; the rejection may
+   * carry a Host failure code (`workspace/import-*`). Absent hides the import entry.
+   */
+  importCodeWorkspace?: ((path: string) => Promise<unknown>) | undefined
 }
 
 /**
@@ -76,6 +91,10 @@ export function WorkspacePickFlow({
   onBusyChange,
   side = 'bottom',
   selectedId,
+  projectTarget = null,
+  addProject,
+  onClearProjectTarget,
+  importCodeWorkspace,
 }: WorkspacePickFlowProps) {
   // Without an owner-provided anchor, the menu remains hidden.
   const absentAnchor = useRef<HTMLElement>(null)
@@ -88,12 +107,43 @@ export function WorkspacePickFlow({
   const [modalError, setModalError] = useState<string | null>(null)
   const [flowOpen, setFlowOpen] = useState(false)
   const [pickingFolder, setPickingFolder] = useState(false)
+  // .code-workspace import: the document flow reuses the directory-flow hole
+  // with `document: true`; the typed-path modal is the fallback when the
+  // occupant has no document chooser.
+  const [importOpen, setImportOpen] = useState(false)
+  const [importPath, setImportPath] = useState('')
+  const [importPending, setImportPending] = useState(false)
+  const [importFlowOpen, setImportFlowOpen] = useState(false)
+  const [importPicking, setImportPicking] = useState(false)
+  /** True when the folder-error dialog answers for a failed import, so its retry reopens the import flow. */
+  const [importRetry, setImportRetry] = useState(false)
   // One picking interaction at a time: while the flow is open (native chooser
   // pending, browse dialog up) or its pick is being adopted, every other
   // menu action stays disabled — a late outcome must not race a concurrent
   // selection or adoption.
-  const flowBusy = flowOpen || pickingFolder
+  const flowBusy = flowOpen || pickingFolder || importFlowOpen || importPicking
   useEffect(() => { onBusyChange?.(flowBusy) }, [flowBusy, onBusyChange])
+  // The add-project target is released only at explicit flow endpoints
+  // (picked, cancelled, error dismissed) or when the pick menu is dismissed
+  // without the flow ever opening — tracked by flowOpenedRef, because the
+  // menu's onClose ALSO fires for the internal transition into the directory
+  // dialog, and a time/state-based clear races it: the store-driven menu
+  // close and setFlowOpen(true) do not land in the same render, so a
+  // `!open && !flowOpen` effect clears the target right before the dialog
+  // opens and the pick falls back to creating a new Workspace.
+  const flowOpenedRef = useRef(false)
+  // One release per target episode. `Menu`'s dismissal observer can fire its
+  // onClose more than once (anchor re-attach, inert/hidden mutations), and a
+  // second release would clear a target a new gesture just set.
+  const releasedForRef = useRef<WorkspaceId | null | undefined>(undefined)
+  const releaseTarget = (): void => {
+    if (releasedForRef.current === projectTarget) return
+    releasedForRef.current = projectTarget
+    onClearProjectTarget?.()
+  }
+  // A new target (or the same id re-armed after a clear) opens a fresh release
+  // episode; the guard above then absorbs repeated dismissal hooks.
+  useEffect(() => { releasedForRef.current = undefined }, [projectTarget])
 
   // The occupied hole gates the picking affordance: with no composed flow the
   // entry simply is not there (the seam's documented no-flow default). The
@@ -108,9 +158,25 @@ export function WorkspacePickFlow({
   useEffect(() => {
     if (flowOpen && !flowAvailable) setFlowOpen(false)
   }, [flowOpen, flowAvailable])
+  // A project target flips the flow's meaning: the picked directory joins an
+  // existing Workspace, so the entry says "add project folder" and the import
+  // row (which registers a Workspace of its own) is not offered here.
+  const projectMode = projectTarget !== null && addProject !== undefined
   const addEntries: MenuEntry[] = flowAvailable
-    ? [{ id: ADD_WORKSPACE, label: t('menu.addWorkspace'), icon: <IconPlusOutlineRegular size={16} />, disabled: flowBusy }]
-    : []
+    ? [
+      {
+        id: ADD_WORKSPACE,
+        label: t(projectMode ? 'menu.addProject' : 'menu.addWorkspace'),
+        icon: <IconPlusOutlineRegular size={16} />,
+        disabled: flowBusy,
+      },
+      ...projectMode || importCodeWorkspace === undefined
+        ? []
+        : [{ id: IMPORT_CODE_WORKSPACE, label: t('menu.importCodeWorkspace'), icon: <IconPlusOutlineRegular size={16} />, disabled: flowBusy }],
+    ]
+    : projectMode || importCodeWorkspace === undefined
+      ? []
+      : [{ id: IMPORT_CODE_WORKSPACE, label: t('menu.importCodeWorkspace'), icon: <IconPlusOutlineRegular size={16} />, disabled: flowBusy }]
   // With workspaces listed, the add action pins below the scroll region
   // (divider + always visible); otherwise it IS the menu.
   const pinAdd = !addOnly && workspaces.length > 0
@@ -157,25 +223,102 @@ export function WorkspacePickFlow({
   const closeModal = (): void => {
     setErrorOpen(false)
     setModalError(null)
+    setImportRetry(false)
+    // Giving up after a failed adopt releases the target; "Choose again"
+    // goes through openDirectoryFlow, which keeps it.
+    releaseTarget()
   }
 
-  /** Adopt a picked directory; failures land in the folder-error dialog (Choose again reopens the flow). */
-  const adoptDirectory = (path: string): Promise<void> =>
-    createWorkspace({ path }).then((workspace) => {
+  /**
+   * Adopt a picked directory; failures land in the folder-error dialog
+   * (Choose again reopens the flow). With a project target the directory
+   * joins that Workspace as a member instead of creating a new one.
+   */
+  const adoptDirectory = (path: string): Promise<void> => {
+    const adopting = addProject !== undefined && projectTarget !== null
+      ? { add: addProject, target: projectTarget }
+      : null
+    const action = adopting === null
+      ? createWorkspace({ path }).then(workspace => workspace.workspaceId)
+      : adopting.add(adopting.target, path).then(() => adopting.target)
+    return action.then((workspaceId) => {
       setFlowOpen(false)
-      onPick(workspace.workspaceId)
+      flowOpenedRef.current = false
+      releaseTarget()
+      onPick(workspaceId)
     }).catch((reason: unknown) => {
-      setModalError(reason instanceof Error ? reason.message : String(reason))
+      const code = typeof reason === 'object' && reason !== null && 'code' in reason
+        ? reason.code
+        : undefined
+      setModalError(code === 'workspace/path-exists'
+        ? t('folderError.exists')
+        : reason instanceof Error ? reason.message : String(reason))
       setFlowOpen(false)
+      flowOpenedRef.current = false
       setErrorOpen(true)
     })
+  }
 
   const openDirectoryFlow = useCallback((): void => {
+    flowOpenedRef.current = true
     onClose()
     setErrorOpen(false)
     setModalError(null)
     setFlowOpen(true)
   }, [onClose])
+
+  /**
+   * Adopt an imported `.code-workspace` document: the Host registers or merges
+   * the Workspace and the result enters through onPick like a picked folder.
+   */
+  const adoptImport = (path: string): Promise<void> => {
+    if (importCodeWorkspace === undefined) return Promise.resolve()
+    return importCodeWorkspace(path).then((result) => {
+      setImportFlowOpen(false)
+      setImportOpen(false)
+      setImportPath('')
+      flowOpenedRef.current = false
+      const workspace = (result as { workspace?: WorkspaceView }).workspace
+      if (workspace !== undefined) onPick(workspace.workspaceId)
+    }).catch((reason: unknown) => {
+      setImportFlowOpen(false)
+      setImportOpen(false)
+      flowOpenedRef.current = false
+      setModalError(importErrorText(reason))
+      setImportRetry(true)
+      setErrorOpen(true)
+    })
+  }
+
+  const openImportFlow = (): void => {
+    flowOpenedRef.current = true
+    onClose()
+    if (flowAvailable) setImportFlowOpen(true)
+    else setImportOpen(true)
+  }
+
+  const closeImport = (): void => {
+    setImportOpen(false)
+    setImportPath('')
+  }
+
+  /** Map an import failure to a localized line; unknown failures show the Host message. */
+  const importErrorText = (reason: unknown): string => {
+    const code = typeof reason === 'object' && reason !== null && 'code' in reason
+      ? (reason as { code?: unknown }).code
+      : undefined
+    if (code === 'workspace/import-not-found') return t('import.error.notFound')
+    if (code === 'workspace/import-no-document') return t('import.error.noDocument')
+    if (code === 'workspace/import-invalid') return t('import.error.invalid')
+    if (code === 'workspace/import-empty') return t('import.error.empty')
+    return reason instanceof Error ? reason.message : String(reason)
+  }
+
+  const submitImport = (): void => {
+    if (importPending) return
+    setImportPending(true)
+    void adoptImport(importPath).catch(() => undefined).finally(() => { setImportPending(false) })
+  }
 
   // A menu exists to disambiguate between targets. With no workspaces listed
   // and the add action the only entry left, the anchor gesture IS that action:
@@ -195,15 +338,41 @@ export function WorkspacePickFlow({
 
   /** Owner side of the flow conversation: adopt keeps the flow open (busy) until the Host answers. */
   const flowOwner: DirectoryFlowOwnerProps = {
-    open: flowOpen,
-    busy: pickingFolder,
+    open: flowOpen || importFlowOpen,
+    document: importFlowOpen,
+    busy: pickingFolder || importPicking,
     onPicked: (path) => {
+      if (importFlowOpen) {
+        setImportPicking(true)
+        void adoptImport(path).finally(() => { setImportPicking(false) })
+        return
+      }
       setPickingFolder(true)
       void adoptDirectory(path).finally(() => { setPickingFolder(false) })
     },
-    onCancel: () => { setFlowOpen(false) },
-    onError: (message) => {
+    onCancel: () => {
+      if (importFlowOpen) {
+        // Cancelling the document chooser is a plain dismiss; the typed-path
+        // modal is only the fallback for a MISSING chooser (onError), never a
+        // second dialog after an operator decision.
+        setImportFlowOpen(false)
+        flowOpenedRef.current = false
+        return
+      }
       setFlowOpen(false)
+      flowOpenedRef.current = false
+      releaseTarget()
+    },
+    onError: (message) => {
+      if (importFlowOpen) {
+        // No document chooser (or a chooser failure): fall back to the typed path.
+        setImportFlowOpen(false)
+        flowOpenedRef.current = false
+        setImportOpen(true)
+        return
+      }
+      setFlowOpen(false)
+      flowOpenedRef.current = false
       setModalError(message)
       setErrorOpen(true)
     },
@@ -212,6 +381,10 @@ export function WorkspacePickFlow({
   const handleSelect = (id: string): void => {
     if (id === ADD_WORKSPACE) {
       openDirectoryFlow()
+      return
+    }
+    if (id === IMPORT_CODE_WORKSPACE) {
+      openImportFlow()
       return
     }
     onPick(id as WorkspaceId)
@@ -234,7 +407,12 @@ export function WorkspacePickFlow({
         maxVisibleRows={pinAdd ? VISIBLE_WORKSPACE_ROWS : undefined}
         selectedId={selectedId}
         onSelect={handleSelect}
-        onClose={onClose}
+        onClose={() => {
+          onClose()
+          // Dismissed without the flow ever opening releases the target; the
+          // internal menu→dialog transition has the ref set and keeps it.
+          if (!flowOpenedRef.current) releaseTarget()
+        }}
         side={side}
         portal
         anchorRef={anchorRef ?? absentAnchor}
@@ -250,12 +428,37 @@ export function WorkspacePickFlow({
           <>
             <Button variant="outline" className={css.modalAction} onClick={closeModal}>{t('cancel')}</Button>
             {/* Retrying needs an occupant to serve the flow; without one the
-              * button would open a flow nobody can answer or cancel. */}
-            <Button variant="primary" className={css.modalAction} disabled={!flowAvailable} onClick={openDirectoryFlow}>{t('folderError.retry')}</Button>
+              * button would open a flow nobody can answer or cancel. Import
+              * failures retry through the import flow instead. */}
+            <Button variant="primary" className={css.modalAction} disabled={!importRetry && !flowAvailable} onClick={importRetry ? openImportFlow : openDirectoryFlow}>{importRetry ? t('import.retry') : t('folderError.retry')}</Button>
           </>
         )}
       >
         <div className={css.modalError} role="alert">{modalError}</div>
+      </Modal>
+      <Modal
+        open={importOpen}
+        onClose={closeImport}
+        closeLabel={t('close')}
+        title={t('import.title')}
+        footer={(
+          <>
+            <Button variant="outline" className={css.modalAction} disabled={importPending} onClick={closeImport}>{t('cancel')}</Button>
+            <Button variant="primary" className={css.modalAction} disabled={importPending || importPath.trim() === ''} onClick={submitImport}>{t('import.confirm')}</Button>
+          </>
+        )}
+      >
+        <div className={css.modalError}>{t('import.desc')}</div>
+        <input
+          className={css.modalAction}
+          value={importPath}
+          placeholder={t('import.placeholder')}
+          aria-label={t('import.title')}
+          disabled={importPending}
+          onChange={(event) => { setImportPath(event.target.value) }}
+          onKeyDown={(event) => { if (event.key === 'Enter') submitImport() }}
+        />
+        {importPending && <div className={css.modalError} role="status">{t('import.pending')}</div>}
       </Modal>
     </>
   )
@@ -265,29 +468,16 @@ export function WorkspacePickFlow({
  * The flow inputs both picker surfaces forward unchanged; each surface
  * supplies only the render function of its own directory-flow hole.
  */
-type PickerSurfaceProps = Pick<
-  WorkspacePickFlowProps,
-  't' | 'open' | 'anchorRef' | 'useWorkspaces' | 'createWorkspace' | 'useDirectoryFlow' | 'selectedId' | 'onPick' | 'onClose'
->
+type PickerSurfaceProps = Omit<WorkspacePickFlowProps, 'renderDirectoryFlow'>
 
 function surfaceFlow(
-  { t, open, anchorRef, useWorkspaces, createWorkspace, useDirectoryFlow, selectedId, onPick, onClose }: PickerSurfaceProps,
+  props: PickerSurfaceProps,
   renderDirectoryFlow: WorkspacePickFlowProps['renderDirectoryFlow'],
 ): ReactElement {
-  return (
-    <WorkspacePickFlow
-      t={t}
-      open={open}
-      anchorRef={anchorRef}
-      useWorkspaces={useWorkspaces}
-      createWorkspace={createWorkspace}
-      useDirectoryFlow={useDirectoryFlow}
-      renderDirectoryFlow={renderDirectoryFlow}
-      selectedId={selectedId}
-      onPick={onPick}
-      onClose={onClose}
-    />
-  )
+  // Everything the surface received goes to the flow unchanged, so a new flow
+  // input (the multi-root `projectTarget` / `addProject` / import adoption)
+  // reaches every surface without listing it again here.
+  return <WorkspacePickFlow {...props} renderDirectoryFlow={renderDirectoryFlow} />
 }
 
 /**

@@ -1,4 +1,4 @@
-import { IconEditOutlineRegular, IconTrashOutlineRegular, IconPinFillRegular, IconPinOutlineRegular, IconUnarchiveOutlineRegular, IconArchiveOutlineRegular, IconBranchOutlineRegular, IconCopyOutlineRegular, IconMailReadOutlineRegular, IconMailUnreadOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { IconEditOutlineRegular, IconTrashOutlineRegular, IconPinFillRegular, IconPinOutlineRegular, IconUnarchiveOutlineRegular, IconArchiveOutlineRegular, IconBranchOutlineRegular, IconCopyOutlineRegular, IconMailReadOutlineRegular, IconMailUnreadOutlineRegular, IconProjectAddOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { SessionMenu } from './session-actions/SessionMenu.tsx'
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 /**
@@ -141,7 +141,7 @@ const NS = 'workspace'
  * and reloads with it.
  */
 export const inject = ['contextMenus',
-  'slots', 'sessions', 'workspaces', 'locale', 'remote', 'remote.directoryPicker', 'layout', 'shortcuts', 'remoteAccess',
+  'slots', 'sessions', 'workspaces', 'locale', 'remote', 'remote.directoryPicker', 'remote.session', 'layout', 'shortcuts', 'remoteAccess',
   'uiSession', 'uiSession.sessionStatus',
 ]
 
@@ -322,6 +322,10 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     dismissToast: () => { rowToast.set(null) },
   })
   const workspaceActionRequest = createSnapshotStore<WorkspaceActionRequest | null>(null)
+  // Multi-root: the workspace whose next "add project folder" pick joins it.
+  // The menu entry sets it; the browser opens the shared add flow targeting it
+  // and releases it once that flow settles or is dismissed.
+  const addProjectRequest = createSnapshotStore<WorkspaceId | null>(null)
   const requestWorkspaceAction = (workspaceId: WorkspaceId, displayTitle: string, action: 'rename' | 'delete'): void => {
     const workspace = workspaces.list.getSnapshot().items.find(row => row.workspaceId === workspaceId)
     if (workspace === undefined || !ctx.remoteAccess.source('workspace', workspaceId, `workspace/${action}`).getSnapshot()) return
@@ -330,12 +334,18 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   ctx.slots.inject('contextMenu.icon', function* () {
     for (const [key, Icon] of Object.entries({
       'workspace.rename': IconEditOutlineRegular, 'workspace.delete': IconTrashOutlineRegular,
+      'workspace.addProject': IconProjectAddOutlineRegular,
       'workspace.pin': IconPinOutlineRegular, 'workspace.unpin': IconPinFillRegular,
       'workspace.archive': IconArchiveOutlineRegular, 'workspace.unarchive': IconUnarchiveOutlineRegular,
       'workspace.fork': IconBranchOutlineRegular, 'workspace.copy': IconCopyOutlineRegular,
       'workspace.markRead': IconMailReadOutlineRegular, 'workspace.markUnread': IconMailUnreadOutlineRegular,
     })) yield ctx.slots.register({ name: 'contextMenu.icon', key }, Icon)
   })
+  ctx.effect(() => ctx.contextMenus.register({
+    id: 'workspace.addProject', target: 'workspace', order: 50,
+    resolve: ({ workspaceId }) => ctx.remoteAccess.source('workspace', workspaceId, 'workspace/addProject').getSnapshot()
+      ? [{ id: 'addProject', label: ctx.locale.bind(NS)('menu.addProject'), icon: { key: 'workspace.addProject' }, run: () => { addProjectRequest.set(workspaceId) } }] : [],
+  }), 'workspace: add project folder menu action')
   ctx.effect(() => ctx.contextMenus.register({
     id: 'workspace.rename', target: 'workspace', order: 100,
     resolve: ({ workspaceId, displayTitle }) => ctx.remoteAccess.source('workspace', workspaceId, 'workspace/rename').getSnapshot()
@@ -364,16 +374,41 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     },
     unarchiveSession: async (sessionId) => { await uiWorkspace.unarchiveSession(sessionId) },
     createWorkspace: input => workspaces.create(input),
+    addProject: async (workspaceId, path) => { await workspaces.addProject(workspaceId, path) },
+    importCodeWorkspace: path => workspaces.importCodeWorkspace(path),
+    removeProject: async (workspaceId, path) => { await workspaces.removeProject(workspaceId, path) },
+    canRevealWorkspacePath: async () => {
+      const result = await ctx.remote.session.canOpenWorkspacePath()
+      return result.ok && result.value
+    },
+    revealWorkspacePath: async (path) => {
+      const result = await ctx.remote.session.openWorkspacePath({ path, action: 'reveal' })
+      return result.ok
+    },
     requestSearch: shortcutControls.search,
+    clearAddProjectRequest: () => { addProjectRequest.set(null) },
     requestAddWorkspace: shortcutControls.add,
     closeAddWorkspace: shortcutControls.closeAdd,
     setDirectoryBusy: shortcutControls.directoryBusy,
-    hooks: { workspaceActionRequest, contextMenuOpener: ctx.contextMenus.opener, directoryFlow: browserFlowSource, hostInfo,
-      workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog },
+    hooks: {
+      workspaceActionRequest, addProjectRequest, contextMenuOpener: ctx.contextMenus.opener, directoryFlow: browserFlowSource, hostInfo,
+      workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog,
+    },
   })
-  const pickerInjected = (directoryFlow: HostObservable<boolean>) => (): WorkspacePickerInjected => ({
+  // Only the blank-session picker adopts a `.code-workspace` import: that
+  // document registers a new Workspace, which belongs to the create surface,
+  // not to another plugin's `workspace.picker` occurrence (whose caller owns
+  // what a pick means). Absent importCodeWorkspace hides the entry.
+  const pickerInjected = (
+    directoryFlow: HostObservable<boolean>,
+    extras: { importCodeWorkspace?: (path: string) => Promise<unknown> } = {},
+  ) => (): WorkspacePickerInjected => ({
     createWorkspace: input => workspaces.create(input),
+    ...extras,
     hooks: { directoryFlow },
+  })
+  const heroPickerInjected = pickerInjected(pickerFlowSource, {
+    importCodeWorkspace: path => workspaces.importCodeWorkspace(path),
   })
   // Each registration declares its owned children in the same call; slot
   // injection follows both the owner and declaration HMR lifetimes.
@@ -425,7 +460,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     {
       name: 'conversation.hero.workspace',
       children: { 'conversation.hero.workspace.directoryFlow': { kind: 'single', scope: 'root' } },
-      inject: pickerInjected(pickerFlowSource),
+      inject: heroPickerInjected,
       locale: NS,
     },
     WorkspacePicker,

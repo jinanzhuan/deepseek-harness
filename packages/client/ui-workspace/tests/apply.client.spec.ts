@@ -43,7 +43,7 @@ const sessionState = (items: readonly SessionSummary[]): SessionListState => ({
   projectionsBySession: {},
 })
 const workspace = (id: string, sessionIds: readonly string[]): WorkspaceView => ({
-  workspaceId: id as WorkspaceId, path: `/projects/${id}`, title: id,
+  workspaceId: id as WorkspaceId, path: `/projects/${id}`, paths: [`/projects/${id}`], missingPaths: [], title: id,
   sessionIds: sessionIds.map(sid), createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
 })
 const workspaceState = (
@@ -160,7 +160,16 @@ async function bench(access: 'fake' | 'static' = 'fake') {
   } as never)
   const pickDirectory = vi.fn(() => Promise.resolve({ ok: true as const, value: '/projects/picked' }))
   const directoryPicker = { pick: pickDirectory }
-  Object.assign(new TestRemote(ctx), { directoryPicker })
+  // The member-row reveal probe and action are Session-namespace remotes.
+  const sessionRemote = {
+    canOpenWorkspacePath: vi.fn(async () => ({ ok: true as const, value: false })),
+    openWorkspacePath: vi.fn(async () => ({ ok: true as const, value: false })),
+  }
+  const remote = new TestRemote(ctx)
+  Object.assign(remote, { directoryPicker })
+  // `directoryPicker` is provided as its own service below; only the Session
+  // namespace rides on the double (it has no own member by that name).
+  remote.provideNamespaces({ session: sessionRemote })
   ctx.provide('remote.directoryPicker', directoryPicker as never)
   const locale = new LocaleRuntime(ctx)
   // These specs assert the shipped Chinese copy. There is no jsdom `window`
@@ -171,7 +180,7 @@ async function bench(access: 'fake' | 'static' = 'fake') {
   return {
     ctx, slots: ctx.get('slots') as SlotRegistry, locale, create, rename, commands, accessSource,
     whenResourceAccess, stopGuard, status,
-    retain, using, selectPanel, search, renameSession, binding, fork, pickDirectory, pinSession, unpinSession,
+    retain, using, selectPanel, search, renameSession, binding, fork, pickDirectory, pinSession, unpinSession, sessionRemote,
     workspacesSubscribe, initializeDefault, history, scope, sessionOf,
     setWorkspaces: (snapshot: WorkspaceSnapshot): void => { workspaceSnapshot = snapshot },
     setSessions: (snapshot: SessionListState): void => { sessionSnapshot = snapshot },
@@ -240,7 +249,7 @@ const settled = (): Promise<void> => new Promise((resolve) => { setTimeout(resol
 describe('ui-workspace apply', () => {
   it('declares the services it drives', () => {
     expect(inject).toEqual(['contextMenus',
-      'slots', 'sessions', 'workspaces', 'locale', 'remote', 'remote.directoryPicker', 'layout', 'shortcuts', 'remoteAccess',
+      'slots', 'sessions', 'workspaces', 'locale', 'remote', 'remote.directoryPicker', 'remote.session', 'layout', 'shortcuts', 'remoteAccess',
       'uiSession', 'uiSession.sessionStatus',
     ])
   })
@@ -1053,8 +1062,17 @@ it('captures Workspace menu requests, rechecks mutable access, and withdraws reg
   const target = { kind: 'workspace' as const, value: { workspaceId: 'alpha' as WorkspaceId, path: '/projects/alpha', displayTitle: 'Alpha' } }
   const menu = b.ctx.contextMenus.resolve(target)
   await menu.ready
-  expect(menu.source.getSnapshot().map(item => item.id)).toEqual(['workspace.rename/rename', 'workspace.delete/delete'])
-  menu.select('workspace.rename/rename')
+  expect(menu.source.getSnapshot().map(item => item.id)).toEqual([
+    'workspace.addProject/addProject', 'workspace.rename/rename', 'workspace.delete/delete',
+  ])
+  menu.select('workspace.addProject/addProject')
+  expect(browser.hooks.addProjectRequest.getSnapshot()).toBe('alpha')
+  browser.clearAddProjectRequest()
+  expect(browser.hooks.addProjectRequest.getSnapshot()).toBeNull()
+  // Selecting closes the menu; the next action resolves it again.
+  const renameMenu = b.ctx.contextMenus.resolve(target)
+  await renameMenu.ready
+  renameMenu.select('workspace.rename/rename')
   expect(browser.hooks.workspaceActionRequest.getSnapshot()).toEqual({ action: 'rename', workspaceId: 'alpha', displayTitle: 'Alpha', storedTitle: 'alpha' })
   browser.settleWorkspaceAction()
   const removed = b.ctx.contextMenus.resolve(target)

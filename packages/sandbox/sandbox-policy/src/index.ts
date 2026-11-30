@@ -22,6 +22,7 @@
  * @module @deepseek-ai/dsh-sandbox-policy
  */
 
+import { existsSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { z as zod } from 'zod'
@@ -33,6 +34,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import type {} from '@deepseek-ai/dsh-workspace'
 
 export { SANDBOX_MODES, setSandboxMode } from './session-mode.ts'
 
@@ -212,9 +214,19 @@ export class SandboxPolicyService extends Service {
   resolve(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy {
     const { session } = request
     const registrations = session === undefined ? undefined : this.writableRootRegistrations.get(session)
-    const additionalWritableRoots = registrations === undefined
-      ? this.additionalWritableRoots
-      : resolveAdditionalWritableRoots([...(this.additionalWritableRoots ?? []), ...registrations.values()])
+    // Multi-root widening: a session accounted by a multi-root Workspace may
+    // also write under EVERY member directory of that workspace (primary
+    // first). Missing members are skipped rather than rejected: the Workspace
+    // projection reports them through `missingPaths`, and one unmounted
+    // member must not disable every sandboxed operation of the session.
+    const members = session === undefined
+      ? undefined
+      : this.ctx.get('workspaceRegistry')?.pathsForSession(session.id)?.filter(path => existsSync(path))
+    const additionalWritableRoots = resolveAdditionalWritableRoots([
+      ...(this.additionalWritableRoots ?? []),
+      ...(registrations?.values() ?? []),
+      ...(members ?? []),
+    ])
     return {
       mode: request.mode ?? (session === undefined ? undefined : this.overrideOf(session)) ?? this.defaultMode,
       workspaceRoot: this.sessionWorkspaceRoot(session),

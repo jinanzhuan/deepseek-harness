@@ -82,8 +82,16 @@ async function bench(): Promise<SlotTestRuntime> {
   runtime.ctx.provide('layout', { selectPanel: vi.fn(), beginNavigation: () => new AbortController().signal })
   runtime.releaseWorkspaceSource()
   // Directory picking goes through the probe occupant; the namespace only has
-  // to be there for ui-workspace's inject to settle.
-  runtime.remote.provideNamespaces({ directoryPicker: {} })
+  // to be there for ui-workspace's inject to settle. `session` carries the
+  // multi-root member-row reveal endpoints, which must exist for the same
+  // reason even though the picker surface never calls them.
+  runtime.remote.provideNamespaces({
+    directoryPicker: {},
+    session: {
+      canOpenWorkspacePath: async () => ({ ok: true, value: false }),
+      openWorkspacePath: async () => ({ ok: true }),
+    },
+  })
   const locale = new LocaleRuntime(runtime.ctx)
   runtime.ctx.provide('locale', locale)
   runtime.slots.installLocale(locale)
@@ -143,6 +151,7 @@ describe('workspace.picker Factory', () => {
       await act(async () => {
         resolve({
           workspaceId: 'w-project' as WorkspaceId, title: 'project', path: '/tmp/project',
+          paths: ['/tmp/project'], missingPaths: [],
           sessionIds: [], createdAt: '0', updatedAt: '0',
         })
       })

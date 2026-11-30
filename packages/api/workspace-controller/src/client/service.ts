@@ -4,7 +4,7 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { RemoteFailure } from '@deepseek-ai/dsh-typert-protocol'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import type { WorkspaceView } from '../types.ts'
+import type { WorkspaceImportCodeWorkspaceValue, WorkspaceView } from '../types.ts'
 import type { ClientWorkspaceModel, WorkspaceSnapshot } from './model.ts'
 
 /** Structured create failure for callers that distinguish Host business errors. */
@@ -66,6 +66,26 @@ export interface IWorkspaces {
    * @returns the renamed Workspace.
    */
   rename(workspaceId: WorkspaceId, title: string): Promise<WorkspaceView>
+  /**
+   * Add one member directory to a Workspace.
+   * @param workspaceId - target Workspace.
+   * @param path - existing absolute directory to add.
+   * @returns the updated Workspace.
+   */
+  addProject(workspaceId: WorkspaceId, path: string): Promise<WorkspaceView>
+  /**
+   * Remove one member directory from a Workspace; the primary path cannot be removed.
+   * @param workspaceId - target Workspace.
+   * @param path - member directory to remove.
+   * @returns the updated Workspace.
+   */
+  removeProject(workspaceId: WorkspaceId, path: string): Promise<WorkspaceView>
+  /**
+   * Import a `.code-workspace` document as a Workspace.
+   * @param path - document path, or a directory holding exactly one.
+   * @returns the Workspace the document folded into, whether it was created, and the canonical document path.
+   */
+  importCodeWorkspace(path: string): Promise<WorkspaceImportCodeWorkspaceValue>
   /**
    * Delete a Workspace registration without deleting Sessions or files.
    * @param workspaceId - target Workspace.
@@ -145,6 +165,24 @@ export class WorkspaceController extends Service implements IWorkspaces {
     return result.value.workspace
   }
 
+  async addProject(workspaceId: WorkspaceId, path: string): Promise<WorkspaceView> {
+    const result = await this.model.addProject(workspaceId, path)
+    if (!result.ok) throw commandError('add project path', result.error)
+    return result.value.workspace
+  }
+
+  async removeProject(workspaceId: WorkspaceId, path: string): Promise<WorkspaceView> {
+    const result = await this.model.removeProject(workspaceId, path)
+    if (!result.ok) throw commandError('remove project path', result.error)
+    return result.value.workspace
+  }
+
+  async importCodeWorkspace(path: string): Promise<WorkspaceImportCodeWorkspaceValue> {
+    const result = await this.model.importCodeWorkspace(path)
+    if (!result.ok) throw commandError('import .code-workspace', result.error)
+    return result.value
+  }
+
   async delete(workspaceId: WorkspaceId): Promise<void> {
     const result = await this.model.delete(workspaceId)
     if (!result.ok) throw commandError('delete', result.error)
@@ -186,6 +224,10 @@ export class WorkspaceController extends Service implements IWorkspaces {
   }
 }
 
-function commandError(operation: string, failure: RemoteFailure): Error {
-  return new Error(`workspace ${operation} failed: ${failure.code}: ${failure.message}`)
+/** A command failure that still carries the Host failure code for localized handling (e.g. `workspace/path-exists`). */
+function commandError(operation: string, failure: RemoteFailure): Error & { readonly code: string } {
+  return Object.assign(
+    new Error(`workspace ${operation} failed: ${failure.code}: ${failure.message}`),
+    { code: failure.code },
+  )
 }

@@ -25,6 +25,7 @@ function hook<T>(snapshot: T) {
 
 const view = (id: string, title: string, sessionIds: SessionId[]) => ({
   workspaceId: id as WorkspaceId, title, path: `/home/a/${title}`, sessionIds,
+  paths: [`/home/a/${title}`], missingPaths: [],
   createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
 })
 const workspaces: WorkspaceSnapshot = {

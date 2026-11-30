@@ -9,14 +9,15 @@
  * `sidebar.workspaces.session.row.action` list. Session and Workspace
  * hover cards are suppressed while their menu is open.
  */
-import { useEffect, useId, useRef } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
-  HoverCard, IconArchiveOutlineRegular, MarqueeText,
-  IconFolderCloseRegular, IconFolderOpenRegular,
-  IconNewChatOutlineRegular, IconPinFillRegular,
-  IconTriangleRightFillRegular, IconUnarchiveOutlineRegular, relativeTime, StateDot, Tooltip, useHoverMarquee, useRowDragPreview,
+  HoverCard, IconArchiveOutlineRegular, IconCloseFillRegular, IconCopyOutlineRegular,
+  IconFolderCloseRegular, IconFolderOpenOutlineRegular, IconFolderOpenRegular,
+  IconNewChatOutlineRegular, IconPinFillRegular, IconTrashOutlineRegular,
+  IconTriangleRightFillRegular, IconUnarchiveOutlineRegular, IconWorkspaceTreeOutlineRegular,
+  MarqueeText, Menu, relativeTime, StateDot, Tooltip, useHoverMarquee, useRowDragPreview,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -131,6 +132,122 @@ function rowHalf(e: { clientY: number; currentTarget: HTMLElement }): 'before' |
   return e.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
 }
 
+/** Last path segment, for a member row's label and the removal dialog's folder name. */
+export function memberBaseName(path: string): string {
+  const parts = path.replace(/[/\\]+$/, '').split(/[/\\]/)
+  return parts[parts.length - 1] || path
+}
+
+/**
+ * Member-row verb set supplied by the browser root: the Explorer jump, path
+ * copy, the platform file-manager reveal (absent when the Host cannot open
+ * paths), and member removal (absent while the feature is unwired).
+ */
+export interface MemberMenu {
+  showInExplorer: (path: string) => void
+  copyPath: (path: string) => void
+  reveal?: ((path: string) => void) | undefined
+  remove?: ((path: string) => void) | undefined
+}
+
+/**
+ * One member directory row of a multi-root Workspace: folder glyph and base
+ * name, a "primary" badge in place of the remove button on the Workspace's
+ * own path, a "missing" badge on a directory that no longer exists, and a
+ * context menu with the member verbs.
+ * @param props.path - the member directory, primary first.
+ * @param props.primary - the Workspace's own path; it cannot be removed.
+ * @param props.memberMenu - member verb callbacks; absent renders a plain row.
+ * @param props.missingPaths - members missing on disk at the last Host projection.
+ * @param props.rowKey - the tree's flat row identity.
+ * @param props.t - the browser root's locale seat.
+ * @returns the member row.
+ */
+function MemberRowItem({ path, primary, memberMenu, missingPaths, rowKey, t }: {
+  path: string
+  primary: boolean
+  memberMenu?: MemberMenu | undefined
+  missingPaths?: readonly string[] | undefined
+  rowKey: string
+  t: RowTranslate
+}) {
+  const onRemove = memberMenu?.remove
+  const missing = missingPaths !== undefined && missingPaths.includes(path)
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null)
+  const menuItems = memberMenu === undefined
+    ? []
+    : [
+      { id: 'showInExplorer', label: t('member.menu.showInExplorer'), icon: <IconWorkspaceTreeOutlineRegular /> },
+      { id: 'copyPath', label: t('member.menu.copyPath'), icon: <IconCopyOutlineRegular /> },
+      ...memberMenu.reveal === undefined
+        ? []
+        : [{ id: 'reveal', label: t('member.menu.reveal'), icon: <IconFolderOpenOutlineRegular /> }],
+      ...primary || memberMenu.remove === undefined
+        ? []
+        : [{ id: 'remove', label: t('member.remove'), icon: <IconTrashOutlineRegular />, danger: true }],
+    ]
+  return (
+    <div
+      className={clsx(css.memberRow, missing && css.memberMissing)}
+      data-row-key={rowKey}
+      role="treeitem"
+      title={path}
+      onContextMenu={memberMenu === undefined
+        ? undefined
+        : (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          setMenuAt({ x: e.clientX, y: e.clientY })
+        }}
+    >
+      <span className={clsx(css.slot, css.folder)}>
+        <IconFolderCloseRegular />
+      </span>
+      <span className={css.projectText}>
+        <span className={css.title}>{memberBaseName(path)}</span>
+      </span>
+      {primary && <span className={css.memberBadge}>{t('member.primary')}</span>}
+      {missing && <span className={css.memberBadge}>{t('member.missing')}</span>}
+      {!primary && onRemove !== undefined && (
+        <span className={css.rowActions}>
+          <Tooltip label={t('member.remove')} side="bottom" align="end" delayMs={500}>
+            <button
+              type="button"
+              className={css.iconButton}
+              aria-label={t('member.remove')}
+              onClick={(e) => { e.stopPropagation(); onRemove(path) }}
+            >
+              <IconCloseFillRegular />
+            </button>
+          </Tooltip>
+        </span>
+      )}
+      {memberMenu !== undefined && (
+        <Menu
+          open={menuAt !== null}
+          compact
+          portal
+          contextual
+          anchor={<span style={{ display: 'none' }} />}
+          {...menuAt === null ? {} : { anchorPoint: menuAt }}
+          items={menuItems}
+          onSelect={(id) => {
+            setMenuAt(null)
+            /* v8 ignore next -- Menu can emit only the member rows supplied above. */
+            if (id !== 'showInExplorer' && id !== 'copyPath' && id !== 'reveal' && id !== 'remove') return
+            if (id === 'showInExplorer') memberMenu.showInExplorer(path)
+            else if (id === 'copyPath') memberMenu.copyPath(path)
+            /* v8 ignore next -- the reveal item renders only when the verb is set */
+            else if (id === 'reveal') memberMenu.reveal?.(path)
+            else memberMenu.remove?.(path)
+          }}
+          onClose={() => { setMenuAt(null) }}
+        />
+      )}
+    </div>
+  )
+}
+
 /** Owner props of one Workspace header row; the access Hooks are the browser root's own standard seats. */
 type ProjectRowItemProps = {
   group: GroupNode
@@ -142,6 +259,8 @@ type ProjectRowItemProps = {
   drag?: WorkspaceRowDragProps | undefined
   /** Host account home; POSIX home-rooted hover paths display as `~`. */
   home?: string | undefined
+  /** Member-row verb set; absent renders no member context menus or remove buttons. */
+  memberMenu?: MemberMenu | undefined
   t: RowTranslate
 } & Pick<WorkspaceBrowserProps, 'useWorkspaceAccess' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useContextMenu'>
 
@@ -192,7 +311,7 @@ function WorkspaceProjectRow({ workspaceId, ...props }: ProjectRowItemProps & { 
 }
 
 function ProjectRow({
-  group, containsCurrentDescendant = false, onToggle, drag: offeredDrag, home, newShortcut, t, actions,
+  group, containsCurrentDescendant = false, onToggle, drag: offeredDrag, home, newShortcut, memberMenu, t, actions,
   renderFactorySlot, useContextMenuOpener, useContextMenu,
 }: Omit<ProjectRowItemProps, 'onCreate'> & { actions: ProjectRowActions }) {
   const { getTriggerProps } = useContextMenu()
@@ -266,22 +385,41 @@ function ProjectRow({
   )
   // The ungrouped bucket has no backing Workspace: no card to show.
   if (row.createdAt === undefined) return ownRow
-  return (
-    <HoverCard
-      anchor={ownRow}
-      content={<WorkspaceHoverContent
-        label={row.label}
-        cwd={row.cwd === undefined ? undefined : abbreviateHomePath(row.cwd, home)}
-        createdAt={row.createdAt}
+  // Member rows render from this component's own Fragment slot: a bare
+  // conditional sibling in the caller's children array reconciles into the
+  // HoverCard anchor wrapper and the rows land before their workspace row.
+  const memberRows = row.expanded && row.paths !== undefined && row.paths.length > 1
+    ? row.paths.map((path, index) => (
+      <MemberRowItem
+        key={`member:${group.key}:${path}`}
+        path={path}
+        primary={index === 0}
+        memberMenu={memberMenu}
+        missingPaths={row.missingPaths}
+        rowKey={`member:${group.key}:${path}`}
         t={t}
-      />}
-      openDelayMs={800}
-      grouped
-      disabled={menuOpen}
-      copyText={row.cwd}
-      copyLabel={t('copy')}
-      copiedLabel={t('hover.copied')}
-    />
+      />
+    ))
+    : []
+  return (
+    <>
+      <HoverCard
+        anchor={ownRow}
+        content={<WorkspaceHoverContent
+          label={row.label}
+          cwd={row.cwd === undefined ? undefined : abbreviateHomePath(row.cwd, home)}
+          createdAt={row.createdAt}
+          t={t}
+        />}
+        openDelayMs={800}
+        grouped
+        disabled={menuOpen}
+        copyText={row.cwd}
+        copyLabel={t('copy')}
+        copiedLabel={t('hover.copied')}
+      />
+      {memberRows}
+    </>
   )
 }
 

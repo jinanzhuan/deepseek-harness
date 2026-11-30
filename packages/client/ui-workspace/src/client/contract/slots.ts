@@ -82,6 +82,12 @@ export interface DirectoryFlowOwnerProps {
   open: boolean
   /** True while the owner adopts a picked path (`createWorkspace` in flight); occupants disable their commit affordances. */
   busy: boolean
+  /**
+   * True asks the occupant for a document chooser (the .code-workspace import
+   * flow); occupants without one fall back to the directory chooser, whose
+   * answer the caller still validates.
+   */
+  document?: boolean
   /** The operator picked a directory (absolute host path); the owner adopts it. */
   onPicked: (path: string) => void
   /** The operator dismissed the interaction; the owner just closes the flow. */
@@ -281,6 +287,8 @@ export type WorkspaceBrowserInjected = {
   settleWorkspaceAction: () => void
   hooks: DirectoryPickingInjected['hooks'] & {
     workspaceActionRequest: HostObservable<WorkspaceActionRequest | null>
+    /** A workspace menu's "add project folder" pick; the browser opens its add flow targeting it. */
+    addProjectRequest: HostObservable<WorkspaceId | null>
     /** Instance id of the element that opened the shared context menu. */
     contextMenuOpener: HostObservable<string | null>
     /**
@@ -299,6 +307,8 @@ export type WorkspaceBrowserInjected = {
   requestAddWorkspace: () => void
   /** Consume the directory-picker opening request. */
   closeAddWorkspace: () => void
+  /** Release the pending add-project target after its pick settles or is dismissed. */
+  clearAddProjectRequest: () => void
   /** Publish directory interaction occupancy for command availability. */
   setDirectoryBusy: (busy: boolean) => void
   /**
@@ -336,6 +346,26 @@ export type WorkspaceBrowserInjected = {
   unarchiveSession: (sessionId: SessionId) => Promise<void>
   /** Adopt a picked host directory as a real Workspace before targeting a Session. */
   createWorkspace: (input: { path: string }) => Promise<WorkspaceView>
+  /**
+   * Add one member directory to a Workspace (multi-root). Absent disables the
+   * add-project affordances. The rejection carries the Host failure code (e.g.
+   * `workspace/path-exists`) for localized handling.
+   */
+  addProject?: (workspaceId: WorkspaceId, path: string) => Promise<void>
+  /** Remove one member directory from a Workspace (multi-root). Absent disables member removal. */
+  removeProject?: (workspaceId: WorkspaceId, path: string) => Promise<void>
+  /**
+   * Import one `.code-workspace` document as a Workspace; the rejection
+   * carries the Host failure code (`workspace/import-*`). Absent hides the import entry.
+   */
+  importCodeWorkspace?: (path: string) => Promise<unknown>
+  /**
+   * Whether the Host can open Workspace paths in the system file manager;
+   * absent disables the member row's reveal menu item.
+   */
+  canRevealWorkspacePath?: () => Promise<boolean>
+  /** Reveal one member directory in the system file manager. */
+  revealWorkspacePath?: (path: string) => Promise<boolean>
 }
 
 /** The browser's declared viewing store handle, shared with the row actions that write view state. */
@@ -553,6 +583,8 @@ export type WorkspaceBrowserProps =
 export type WorkspacePickerInjected = DirectoryPickingInjected & {
   /** Adopt a picked host directory as a real Workspace before targeting a Session. */
   createWorkspace: (input: { path: string }) => Promise<WorkspaceView>
+  /** Import one `.code-workspace` document as a Workspace; the rejection may carry a Host failure code (`workspace/import-*`). */
+  importCodeWorkspace?: (path: string) => Promise<unknown>
 }
 
 /**

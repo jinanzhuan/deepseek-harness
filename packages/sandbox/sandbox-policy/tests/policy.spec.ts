@@ -284,6 +284,46 @@ describe('sandbox:policy request context', () => {
     return ctx
   }
 
+  it('widens the writable roots to every member of the session workspace', async () => {
+    const ctx = await promptMounted({ mode: 'workspace-write', workspaceRoot: '/fallback' })
+    // Members join the writable set only while they exist: the resolver drops
+    // missing ones, so an unmounted member cannot disable every sandboxed
+    // operation of the session. Real directories are therefore required here.
+    const base = mkdtempSync(join(tmpdir(), 'dsh-policy-members-'))
+    const main = join(base, 'main')
+    const lib = join(base, 'lib')
+    const missing = join(base, 'not-mounted')
+    mkdirSync(main, { recursive: true })
+    mkdirSync(lib, { recursive: true })
+    try {
+      const accounted = session('sess-membered', main)
+      ctx.provide('workspaceRegistry', {
+        pathsForSession: (id: SessionId) =>
+          id === accounted.id ? [main, lib, missing] : undefined,
+      } as never)
+      expect(ctx.sandboxPolicy.resolve({ session: accounted })).toEqual({
+        mode: 'workspace-write',
+        workspaceRoot: main,
+        // Members widen the writable set through the existing additional-roots
+        // channel rather than a second policy field; the missing member is not
+        // granted and never reaches the model-facing text.
+        additionalWritableRoots: [main, lib],
+        sessionId: 'sess-membered',
+      })
+      await expect(policyContext(ctx, accounted)).resolves.toContain(
+        `Additional writable directories: ${JSON.stringify([main, lib])}`,
+      )
+      // Unaccounted sessions keep the single-root policy and rendering.
+      expect(ctx.sandboxPolicy.resolve({ session: session('sess-loose', '/projects/loose') })).toEqual({
+        mode: 'workspace-write',
+        workspaceRoot: '/projects/loose',
+        sessionId: 'sess-loose',
+      })
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
   it.each(['read-only', 'workspace-write', 'danger-full-access'] as const)('renders the exact %s policy without a capability inventory', async (mode) => {
     const ctx = await promptMounted({ mode, workspaceRoot: '/fallback' })
     const workspaceRoot = '/projects/../projects/current'

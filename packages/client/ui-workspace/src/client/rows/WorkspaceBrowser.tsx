@@ -18,11 +18,11 @@ import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, us
 import clsx from 'clsx'
 import { WorkspaceDialogs } from './WorkspaceDialogs.tsx'
 import {
-  AnimatedRows, HoverCardGroup, IconArchiveCheckOutlineRegular, IconArchiveOffOutlineRegular, IconArchiveOutlineRegular,
+  AnimatedRows, Button, HoverCardGroup, IconArchiveCheckOutlineRegular, IconArchiveOffOutlineRegular, IconArchiveOutlineRegular,
   IconChevronsUpDownOutlineRegular, IconClockOutlineRegular, IconCloseFillRegular,
   IconFlatListOutlineRegular, IconFolderCloseRegular, IconProjectAddOutlineRegular,
   IconQueueOutlineRegular, IconSearchOutlineRegular, IconSlidersTwoOutlineRegular,
-  IconWorkspaceTreeOutlineRegular, Menu, Tooltip,
+  IconWorkspaceTreeOutlineRegular, Menu, Modal, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   SessionListState, SessionSearchResultItem,
@@ -37,7 +37,8 @@ import {
   currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
   owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
 } from '../tree.ts'
-import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
+import { memberBaseName, ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
+import type { MemberMenu } from './Rows.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
 import { WorkspacePickFlow } from '../WorkspacePicker.tsx'
 import css from './WorkspaceBrowser.module.css'
@@ -292,6 +293,10 @@ type SessionTreeProps = Pick<
   revealSessionId?: SessionId | undefined
   /** Acknowledge that the chosen Session row has been revealed. */
   onSessionRevealed: (sessionId: SessionId) => void
+  /** Member-row verbs shared by every group (removal routes through onRemoveProject). */
+  memberActions?: MemberMenu | undefined
+  /** Open the member-removal confirmation for a real Workspace group. */
+  onRemoveProject?: ((workspaceId: WorkspaceId, path: string) => void) | undefined
 }
 
 /** The list-empty placeholder — a glyph over the text; the archived-only view names its filter and offers the way back. */
@@ -320,6 +325,7 @@ function SessionTree({
   insertWorkspaceBefore,
   nestWorkspaces, groupExpansion, setGroupExpanded,
   setSessionOrder, home, t,
+  memberActions, onRemoveProject,
   revealSessionId, onSessionRevealed, shortcuts,
 }: SessionTreeProps) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
@@ -478,6 +484,9 @@ function SessionTree({
     const visible = watermarkRows(group.sessions, watermark)
     const sessionsExpanded = visible.hiddenCount === 0
     rowKeys.push(`workspace:${group.key}`)
+    if (group.expanded && group.paths !== undefined && group.paths.length > 1) {
+      for (const memberPath of group.paths) rowKeys.push(`member:${group.key}:${memberPath}`)
+    }
     const childRows = group.expanded ? children.map(child => renderGroup(child, depth + 1)) : []
     const sessions = visible.rows
     for (const node of sessions) rowKeys.push(`session:${node.id}`)
@@ -568,6 +577,21 @@ function SessionTree({
             startSession(workspaceId)
           }}
           drag={workspaceDragProps}
+          {...memberActions === undefined || workspaceId === undefined
+            ? {}
+            : {
+              memberMenu: {
+                showInExplorer: memberActions.showInExplorer,
+                copyPath: memberActions.copyPath,
+                reveal: memberActions.reveal,
+                remove: onRemoveProject === undefined
+                  ? undefined
+                  : (path: string) => {
+                    /* v8 ignore next -- narrowing guard: memberMenu exists only for real-workspace groups. */
+                    if (workspaceId !== undefined) onRemoveProject(workspaceId, path)
+                  },
+              },
+            }}
         />
         {childRows.length > 0 && (
           <div role="group">
@@ -920,10 +944,16 @@ export function WorkspaceBrowser({
   requestSessionRename,
   notifyArchivedNotOpenable,
   renameWorkspace, useWorkspaceActionRequest, settleWorkspaceAction,
+  useAddProjectRequest, clearAddProjectRequest,
   deleteWorkspace,
   insertWorkspaceBefore,
   unarchiveSession,
   createWorkspace,
+  addProject,
+  removeProject,
+  importCodeWorkspace,
+  canRevealWorkspacePath,
+  revealWorkspacePath,
   searchSessions,
   searchResultLimit,
   useDirectoryFlow,
@@ -962,6 +992,24 @@ export function WorkspaceBrowser({
   // Live occupancy of this surface's directory-flow hole (the same source the
   // flow reads): a composition without a picking affordance can add nothing.
   const directoryFlowAvailable = useDirectoryFlow(occupied => occupied)
+  // Multi-root: a workspace menu's "add project folder" pick arrives here as a
+  // target id; opening the shared add flow in that mode makes the picked
+  // directory join the target instead of creating a new Workspace. The target
+  // is released by the flow itself (picked, cancelled, or error dismissed).
+  // Identity-stable: the pick flow reports busy through an effect keyed on the
+  // callback, so an inline closure re-arms it every render (update-depth loop).
+  const reportFlowBusy = useCallback((busy: boolean) => { setDirectoryBusy(busy) }, [setDirectoryBusy])
+  const addProjectRequest = useAddProjectRequest(value => value)
+  const [projectTarget, setProjectTarget] = useState<WorkspaceId | null>(null)
+  useEffect(() => {
+    if (addProjectRequest === null) return
+    if (!directoryFlowAvailable || addProject === undefined) {
+      clearAddProjectRequest()
+      return
+    }
+    setProjectTarget(addProjectRequest)
+    requestAddWorkspace()
+  }, [addProjectRequest, addProject, directoryFlowAvailable, requestAddWorkspace, clearAddProjectRequest])
   const groupBy = useStore(s => s.groupBy)
   const orderBy = useStore(s => s.orderBy)
   // Persisted view blobs written before the archived filter existed rehydrate
@@ -1121,6 +1169,71 @@ export function WorkspaceBrowser({
   const wsPickerOpen = shortcutState.addRequested
   const wsPlusRef = useRef<HTMLButtonElement>(null)
   const workspaceActionRequest = useWorkspaceActionRequest(value => value)
+
+  // Multi-root: removing a member directory asks first (the files stay on
+  // disk; Sessions using the path as their cwd get a warning line).
+  const [removeProjectTarget, setRemoveProjectTarget] = useState<{ workspaceId: WorkspaceId; path: string } | null>(null)
+  const [removingProject, setRemovingProject] = useState(false)
+  const [removeProjectError, setRemoveProjectError] = useState<string | null>(null)
+  const requestRemoveProject = removeProject === undefined
+    ? undefined
+    : (workspaceId: WorkspaceId, path: string) => {
+      setRemoveProjectTarget({ workspaceId, path })
+      setRemoveProjectError(null)
+    }
+  const closeRemoveProject = () => {
+    if (removingProject) return
+    setRemoveProjectTarget(null)
+    setRemoveProjectError(null)
+  }
+  const confirmRemoveProject = () => {
+    /* v8 ignore next -- the Modal is absent without a target and its button is disabled while removing. */
+    if (removingProject || removeProjectTarget === null || removeProject === undefined) return
+    setRemovingProject(true)
+    setRemoveProjectError(null)
+    removeProject(removeProjectTarget.workspaceId, removeProjectTarget.path).then(() => {
+      setRemovingProject(false)
+      setRemoveProjectTarget(null)
+    }).catch((reason: unknown) => {
+      setRemovingProject(false)
+      setRemoveProjectError(reason instanceof Error ? reason.message : String(reason))
+    })
+  }
+  const removeProjectInUse = removeProjectTarget === null
+    ? 0
+    : list.ids.filter(id => list.byId[id]?.cwd === removeProjectTarget.path).length
+  // Member-row context menu: jump to the Explorer view (the dsh-explorer plugin
+  // listens for this window event), copy the path, reveal it in the system
+  // file manager (only when the Host supports opening paths), and removal
+  // through the confirmation Modal below.
+  const [memberRevealSupported, setMemberRevealSupported] = useState(false)
+  useEffect(() => {
+    if (canRevealWorkspacePath === undefined) return undefined
+    let live = true
+    Promise.resolve(canRevealWorkspacePath()).then((ok) => {
+      if (live) setMemberRevealSupported(ok)
+    }, () => undefined)
+    return () => { live = false }
+  }, [canRevealWorkspacePath])
+  const memberActions = useMemo((): MemberMenu => ({
+    showInExplorer: (path) => {
+      window.dispatchEvent(new CustomEvent('dsh-explorer:reveal', { detail: { path } }))
+    },
+    copyPath: (path) => {
+      try {
+        void navigator.clipboard.writeText(path)
+      } catch {
+        // clipboard unavailable: the menu action degrades to a no-op
+      }
+    },
+    reveal: memberRevealSupported && revealWorkspacePath !== undefined
+      ? (path) => {
+        revealWorkspacePath(path).catch((reason: unknown) => {
+          console.warn('reveal workspace path rejected:', reason)
+        })
+      }
+      : undefined,
+  }), [memberRevealSupported, revealWorkspacePath])
 
   const openSearchResult = (sessionId: SessionId): void => {
     if (archivedSessionIds.includes(sessionId)) {
@@ -1332,12 +1445,19 @@ export function WorkspaceBrowser({
           useDirectoryFlow={useDirectoryFlow}
           renderDirectoryFlow={owner => renderSlot('sidebar.workspaces.directoryFlow', owner)}
           addOnly
-          onBusyChange={setDirectoryBusy}
+          onBusyChange={reportFlowBusy}
           side="right"
+          projectTarget={projectTarget}
+          addProject={addProject}
+          onClearProjectTarget={() => { setProjectTarget(null); clearAddProjectRequest() }}
+          importCodeWorkspace={importCodeWorkspace}
           onPick={(workspaceId) => {
             closeAddWorkspace()
             startSession(workspaceId, { clearPreviousDraft: false })
           }}
+          // Only consume the open request: this callback also fires for the
+          // internal menu→flow transition, so clearing the target here would
+          // drop it before the pick lands. The pick flow owns the release.
           onClose={() => { closeAddWorkspace() }}
         />
       </div>
@@ -1431,6 +1551,8 @@ export function WorkspaceBrowser({
                 insertWorkspaceBefore={insertWorkspaceBefore}
                 revealSessionId={revealSessionId}
                 onSessionRevealed={acknowledgeSessionReveal}
+                memberActions={memberActions}
+                onRemoveProject={requestRemoveProject}
                 home={home}
                 t={t}
               />
@@ -1440,6 +1562,37 @@ export function WorkspaceBrowser({
       {workspaceActionRequest !== null && <WorkspaceDialogs key={`${workspaceActionRequest.action}/${workspaceActionRequest.workspaceId}`}
         request={workspaceActionRequest} workspaces={workspaces} renameWorkspace={renameWorkspace} deleteWorkspace={deleteWorkspace}
         settleWorkspaceAction={settleWorkspaceAction} t={t} />}
+
+      <Modal
+        open={removeProjectTarget !== null}
+        onClose={closeRemoveProject}
+        closeLabel={t('close')}
+        title={t('member.remove.title')}
+        {...removeProjectTarget === null
+          ? {}
+          : { description: t('member.remove.desc', { name: memberBaseName(removeProjectTarget.path) }) }}
+        footer={(
+          <>
+            <Button variant="outline" disabled={removingProject} onClick={closeRemoveProject}>{t('cancel')}</Button>
+            <Button
+              variant="outline"
+              className={css.deleteAction}
+              disabled={removingProject}
+              onClick={confirmRemoveProject}
+            >
+              {t('member.remove.confirm')}
+            </Button>
+          </>
+        )}
+      >
+        {removeProjectInUse > 0 && (
+          <div className={css.deleteStatus} role="alert">
+            {t(removeProjectInUse === 1 ? 'member.remove.inUse.one' : 'member.remove.inUse.other', { n: removeProjectInUse })}
+          </div>
+        )}
+        {removingProject && <div className={css.deleteStatus} role="status">{t('member.remove.pending')}</div>}
+        {removeProjectError !== null && <div className={css.renameError} role="alert">{removeProjectError}</div>}
+      </Modal>
     </div>
   )
 }
