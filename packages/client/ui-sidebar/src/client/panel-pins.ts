@@ -1,8 +1,11 @@
-/** In-memory pin choices for the global panel launchers. */
+/** Pin choices for the global panel launchers, persisted in localStorage. */
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 
 /** Panel whose launcher always shows and never enters the customization list. */
 export const FIXED_PANEL_ID = 'plugins'
+
+/** localStorage key of the unpinned panel id list. */
+const PIN_STORAGE_KEY = 'dsh.sidebar.panel-pins.v1'
 
 const NO_PANELS: readonly string[] = []
 
@@ -19,11 +22,16 @@ export interface PanelPins {
 }
 
 /**
- * Create the in-memory panel pin list; the snapshot keeps its reference until the list changes.
+ * Create the panel pin list, persisted across reloads through the store's
+ * localStorage persistence; the snapshot keeps its reference until the list changes.
  * @returns Unpinned panel ids and the pin mutation.
  */
 export function createPanelPins(): PanelPins {
-  const store = createSnapshotStore<{ readonly unpinned: readonly string[] }>({ unpinned: NO_PANELS })
+  const store = createSnapshotStore<{ readonly unpinned: readonly string[] }>(
+    { unpinned: NO_PANELS }, { persist: { name: PIN_STORAGE_KEY } })
+  // localStorage is editable outside the app: heal a stored non-list instead of crashing every row render.
+  const stored: unknown = store.getSnapshot().unpinned
+  if (!Array.isArray(stored) || !stored.every(entry => typeof entry === 'string')) store.set({ unpinned: NO_PANELS })
   return {
     unpinned: { getSnapshot: () => store.getSnapshot().unpinned, subscribe: listener => store.subscribe(listener) },
     setPinned: (id, pinned) => {
