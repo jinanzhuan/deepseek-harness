@@ -71,6 +71,7 @@ function header(id: string, createdAt: number, options: Partial<Pick<SessionHead
 function workspace(path: string, sessionIds: string[] = [], title = 'Workspace'): WorkspaceRecord {
   return {
     path,
+    paths: [path],
     title,
     sessionIds: sessionIds.map(SessionId),
     createdAt: '2026-01-01T00:00:00.000Z',
